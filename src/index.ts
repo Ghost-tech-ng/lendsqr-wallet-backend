@@ -1,46 +1,29 @@
-import express from 'express';
-import cors from 'cors';
-import helmet from 'helmet';
-import rateLimit from 'express-rate-limit';
 import dotenv from 'dotenv';
-import walletRoutes from './routes/wallet.routes';
-import authRoutes from './routes/auth.routes';
-import errorHandler from './middleware/error.middleware';
-import swaggerUi from 'swagger-ui-express';
-import { specs } from './config/swagger';
 
 dotenv.config();
 
-const app = express();
+const required = ['DATABASE_URL', 'JWT_SECRET', 'KARMA_API_URL', 'KARMA_API_KEY'];
+const missing = required.filter((key) => !process.env[key]);
+if (missing.length) {
+  console.error(`Missing required environment variables: ${missing.join(', ')}`);
+  process.exit(1);
+}
 
-// Swagger UI
-app.use('/api-docs', swaggerUi.serve, swaggerUi.setup(specs));
+// Imported after the env check so the DB pool is never created with a missing connection string.
+const { default: app } = require('./app') as typeof import('./app');
+const { default: db } = require('./config/database') as typeof import('./config/database');
 
-
-// Middleware
-app.use(helmet());
-app.use(cors());
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
-
-// Rate limiting
-const limiter = rateLimit({
-  windowMs: 15 * 60 * 1000, // 15 minutes
-  max: 100 // limit each IP to 100 requests per windowMs
-});
-app.use(limiter);
-
-// Routes
-app.use('/api/auth', authRoutes);
-app.use('/api/wallets', walletRoutes);
-
-// Error handling
-app.use(errorHandler);
-
-const PORT = process.env.PORT || 3000;
-
-app.listen(PORT, () => {
-  console.log(`Server is running on port ${PORT}`);
+const port = Number(process.env.PORT ?? 3000);
+const server = app.listen(port, () => {
+  console.log(`Wallet service listening on port ${port}`);
 });
 
-export default app;
+const shutdown = (signal: string) => {
+  console.log(`${signal} received, shutting down`);
+  server.close(() => {
+    db.destroy().finally(() => process.exit(0));
+  });
+};
+
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));

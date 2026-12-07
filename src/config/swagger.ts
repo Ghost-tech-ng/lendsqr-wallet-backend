@@ -1,3 +1,4 @@
+import path from 'path';
 import swaggerJsdoc from 'swagger-jsdoc';
 
 const options = {
@@ -6,17 +7,12 @@ const options = {
     info: {
       title: 'Demo Credit Wallet Service API',
       version: '1.0.0',
-      description: 'API documentation for Demo Credit wallet functionality',
-      contact: {
-        name: 'API Support',
-        url: 'https://lendsqr.com/support',
-        email: 'support@lendsqr.com'
-      }
+      description: 'API documentation for Demo Credit wallet functionality'
     },
     servers: [
       {
-        url: 'http://localhost:3000',
-        description: 'Development server'
+        url: '/',
+        description: 'Current host'
       }
     ],
     components: {
@@ -108,7 +104,8 @@ const options = {
       }
     }
   },
-  apis: ['./src/routes/*.ts']
+  // Absolute path so the docs are generated from src/ in dev and from dist/ in the container.
+  apis: [path.join(__dirname, '..', 'routes', '*.{ts,js}')]
 };
 
 export const specs = swaggerJsdoc(options);
