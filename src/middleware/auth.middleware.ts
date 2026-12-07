@@ -1,55 +1,60 @@
 import { Request, Response, NextFunction } from 'express';
-import jwt from 'jsonwebtoken';
+import jwt, { JwtPayload } from 'jsonwebtoken';
+import { AppError, forbidden, unauthorized } from '../errors/app-error';
+import { AuthUser } from '../types';
 
-// Extend Express Request type to include user
 declare global {
   namespace Express {
     interface Request {
-      user?: any;
+      user?: AuthUser;
     }
   }
 }
 
-export const authenticate = (req: Request, res: Response, next: NextFunction) => {
-  try {
-    const authHeader = req.headers.authorization;
-    
-    if (!authHeader || !authHeader.startsWith('Bearer ')) {
-      return res.status(401).json({ message: 'Authentication required' });
-    }
+export const authenticate = (req: Request, _res: Response, next: NextFunction) => {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    return next(unauthorized('Authentication required'));
+  }
 
-    const token = authHeader.split(' ')[1];
-    const decoded = jwt.verify(token, process.env.JWT_SECRET!);
-    
-    req.user = decoded;
-    next();
-  } catch (error) {
-    return res.status(401).json({ message: 'Invalid or expired token' });
+  try {
+    const decoded = jwt.verify(authHeader.slice('Bearer '.length), process.env.JWT_SECRET as string) as JwtPayload;
+    req.user = { id: String(decoded.id), email: String(decoded.email) };
+    return next();
+  } catch {
+    return next(unauthorized('Invalid or expired token'));
   }
 };
 
-export const validateKarmaList = async (req: Request, res: Response, next: NextFunction) => {
+export const requireUser = (req: Request): AuthUser => {
+  if (!req.user) {
+    throw unauthorized('Authentication required');
+  }
+  return req.user;
+};
+
+// Adjutor Karma lookup: 200 means the identity is on the blacklist, 404 means it is not.
+// Anything else (outage, bad key) fails closed so a flagged user can never slip through.
+export const validateKarmaList = async (req: Request, _res: Response, next: NextFunction) => {
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  if (!email) {
+    return next();
+  }
+
   try {
-    const { email } = req.body;
-    
-    // Call to Lendsqr Karma API
-    const response = await fetch(`${process.env.KARMA_API_URL}/check`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${process.env.KARMA_API_KEY}`
-      },
-      body: JSON.stringify({ email })
-    });
+    const response = await fetch(
+      `${process.env.KARMA_API_URL}/verification/karma/${encodeURIComponent(email)}`,
+      { headers: { Authorization: `Bearer ${process.env.KARMA_API_KEY}` } },
+    );
 
-    const data = await response.json();
-    
-    if (data.blacklisted) {
-      return res.status(403).json({ message: 'User is blacklisted' });
+    if (response.status === 404) {
+      return next();
     }
-
-    next();
-  } catch (error) {
-    next(error);
+    if (response.ok) {
+      return next(forbidden('User is blacklisted'));
+    }
+    return next(new AppError(503, 'Unable to verify user, try again later'));
+  } catch {
+    return next(new AppError(503, 'Unable to verify user, try again later'));
   }
 };

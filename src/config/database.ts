@@ -1,22 +1,21 @@
-import { Knex } from 'knex';
+import path from 'path';
+import knex, { Knex } from 'knex';
 import dotenv from 'dotenv';
 
 dotenv.config();
 
-const config: Knex.Config = {
+export const knexConfig: Knex.Config = {
   client: 'mysql2',
   connection: process.env.DATABASE_URL,
-  pool: {
-    min: 2,
-    max: 10
-  },
+  pool: { min: 0, max: 10 },
   migrations: {
     tableName: 'knex_migrations',
-    directory: './src/database/migrations'
+    // Resolved from this file so it works from both src/ (ts-node, jest) and dist/ (compiled).
+    directory: path.join(__dirname, '..', 'database', 'migrations'),
+    loadExtensions: [path.extname(__filename)],
   },
-  seeds: {
-    directory: './src/database/seeds'
-  }
 };
 
-export default config;
+const db = knex(knexConfig);
+
+export default db;

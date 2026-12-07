@@ -1,0 +1,33 @@
+services:
+  db:
+    image: mysql:8.4
+    environment:
+      MYSQL_DATABASE: lendsqr_wallet
+      MYSQL_USER: wallet
+      MYSQL_PASSWORD: ${DB_PASSWORD:-wallet}
+      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:-root}
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-p${DB_ROOT_PASSWORD:-root}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    volumes:
+      - db-data:/var/lib/mysql
+
+  api:
+    build: .
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      # MySQL 8 caching_sha2 auth over plain TCP needs the server's RSA key. Fine on this private
+      # compose network; against a managed database use TLS (?ssl=...) instead.
+      DATABASE_URL: mysql://wallet:${DB_PASSWORD:-wallet}@db:3306/lendsqr_wallet?allowPublicKeyRetrieval=true
+      JWT_SECRET: ${JWT_SECRET:-local-dev-only-change-me}
+      KARMA_API_URL: ${KARMA_API_URL:-https://adjutor.lendsqr.com/v2}
+      KARMA_API_KEY: ${KARMA_API_KEY:-replace-me}
+    ports:
+      - "${PORT:-3000}:3000"
+
+volumes:
+  db-data:

@@ -1,7 +1,6 @@
 import { Knex } from 'knex';
 
 export async function up(knex: Knex): Promise<void> {
-  // Users table
   await knex.schema.createTable('users', (table) => {
     table.uuid('id').primary();
     table.string('email').notNullable().unique();
@@ -11,26 +10,26 @@ export async function up(knex: Knex): Promise<void> {
     table.timestamps(true, true);
   });
 
-  // Wallets table
   await knex.schema.createTable('wallets', (table) => {
     table.uuid('id').primary();
-    table.uuid('user_id').references('id').inTable('users').onDelete('CASCADE');
-    table.decimal('balance', 15, 2).defaultTo(0.00);
-    table.string('currency').defaultTo('NGN');
-    table.string('status').defaultTo('active');
+    table.uuid('user_id').notNullable().unique().references('id').inTable('users').onDelete('CASCADE');
+    table.decimal('balance', 15, 2).notNullable().defaultTo(0.0);
+    table.string('currency', 3).notNullable().defaultTo('NGN');
+    table.string('status').notNullable().defaultTo('active');
     table.timestamps(true, true);
   });
 
-  // Transactions table
   await knex.schema.createTable('transactions', (table) => {
     table.uuid('id').primary();
-    table.uuid('wallet_id').references('id').inTable('wallets').onDelete('CASCADE');
+    table.uuid('wallet_id').notNullable().references('id').inTable('wallets').onDelete('CASCADE');
     table.string('type').notNullable();
     table.decimal('amount', 15, 2).notNullable();
     table.string('status').notNullable();
+    // Unique reference makes funding idempotent: replaying a payment reference is rejected by the database.
     table.string('reference').notNullable().unique();
-    table.jsonb('metadata');
+    table.json('metadata');
     table.timestamps(true, true);
+    table.index(['wallet_id', 'created_at']);
   });
 }
 

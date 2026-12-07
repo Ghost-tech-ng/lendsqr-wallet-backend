@@ -1,192 +1,150 @@
+import { randomUUID } from 'crypto';
 import { Knex } from 'knex';
-import { v4 as uuidv4 } from 'uuid';
 import db from '../config/database';
-import { Wallet, Transaction, TransferRequest, WithdrawRequest } from '../types';
+import { badRequest, conflict, notFound } from '../errors/app-error';
+import {
+  FundWalletRequest,
+  Transaction,
+  TransactionMetadata,
+  TransferRequest,
+  Wallet,
+  WithdrawRequest,
+} from '../types';
+
+interface WalletRow extends Omit<Wallet, 'balance'> {
+  balance: string | number;
+}
+
+const toWallet = (row: WalletRow): Wallet => ({ ...row, balance: Number(row.balance) });
+
+const isDuplicateKey = (error: unknown): boolean =>
+  typeof error === 'object' && error !== null && (error as { code?: string }).code === 'ER_DUP_ENTRY';
 
 export class WalletService {
-  private db: Knex;
+  constructor(private readonly db: Knex) {}
 
-  constructor() {
-    this.db = db;
-  }
-
-  async createWallet(userId: string): Promise<Wallet> {
-    const wallet = {
-      id: uuidv4(),
+  async createWallet(userId: string, trx: Knex.Transaction): Promise<Wallet> {
+    const wallet: Wallet = {
+      id: randomUUID(),
       user_id: userId,
       balance: 0,
       currency: 'NGN',
-      status: 'active'
+      status: 'active',
     };
-
-    await this.db('wallets').insert(wallet);
+    await trx('wallets').insert(wallet);
     return wallet;
   }
 
-  async getWallet(userId: string): Promise<Wallet | null> {
-    return await this.db('wallets')
-      .where({ user_id: userId })
-      .first();
+  async getWallet(userId: string): Promise<Wallet> {
+    const row = await this.db<WalletRow>('wallets').where({ user_id: userId }).first();
+    if (!row) {
+      throw notFound('Wallet not found');
+    }
+    return toWallet(row);
   }
 
-  async fundWallet(userId: string, amount: number): Promise<Transaction> {
-    const trx = await this.db.transaction();
-
+  async fundWallet(userId: string, { amount, payment_reference }: FundWalletRequest): Promise<Transaction> {
     try {
-      const wallet = await trx('wallets')
-        .where({ user_id: userId })
-        .first();
-
-      if (!wallet) {
-        throw new Error('Wallet not found');
-      }
-
-      // Update wallet balance
-      await trx('wallets')
-        .where({ id: wallet.id })
-        .update({
-          balance: this.db.raw('balance + ?', [amount]),
-          updated_at: new Date()
+      return await this.db.transaction(async (trx) => {
+        const wallet = await this.lockWallet(trx, userId);
+        await this.adjustBalance(trx, wallet.id, amount);
+        return this.record(trx, wallet.id, 'credit', amount, `FUND-${payment_reference}`, {
+          source: 'wallet_funding',
+          payment_reference,
         });
-
-      // Create transaction record
-      const transaction = {
-        id: uuidv4(),
-        wallet_id: wallet.id,
-        type: 'credit',
-        amount,
-        status: 'completed',
-        reference: `FUND-${uuidv4()}`,
-        metadata: { source: 'wallet_funding' }
-      };
-
-      await trx('transactions').insert(transaction);
-      await trx.commit();
-
-      return transaction;
+      });
     } catch (error) {
-      await trx.rollback();
+      if (isDuplicateKey(error)) {
+        throw conflict('Payment reference has already been used');
+      }
       throw error;
     }
   }
 
   async transfer(userId: string, { recipient_email, amount }: TransferRequest): Promise<Transaction> {
-    const trx = await this.db.transaction();
-
-    try {
-      // Get sender's wallet
-      const senderWallet = await trx('wallets')
-        .where({ user_id: userId })
-        .first();
-
-      if (!senderWallet) {
-        throw new Error('Sender wallet not found');
-      }
-
-      if (senderWallet.balance < amount) {
-        throw new Error('Insufficient funds');
-      }
-
-      // Get recipient's wallet
-      const recipient = await trx('users')
-        .where({ email: recipient_email })
-        .first();
-
+    return this.db.transaction(async (trx) => {
+      const recipient = await trx('users').where({ email: recipient_email }).first('id');
       if (!recipient) {
-        throw new Error('Recipient not found');
+        throw notFound('Recipient not found');
+      }
+      if (recipient.id === userId) {
+        throw badRequest('Cannot transfer to your own wallet');
       }
 
-      const recipientWallet = await trx('wallets')
-        .where({ user_id: recipient.id })
-        .first();
+      // Lock both wallets in a fixed order so concurrent opposite transfers cannot deadlock.
+      const [first, second] = [userId, recipient.id as string].sort();
+      const locked = new Map<string, Wallet>();
+      for (const id of [first, second]) {
+        locked.set(id, await this.lockWallet(trx, id));
+      }
+      const sender = locked.get(userId) as Wallet;
+      const receiver = locked.get(recipient.id) as Wallet;
 
-      // Debit sender
-      await trx('wallets')
-        .where({ id: senderWallet.id })
-        .update({
-          balance: this.db.raw('balance - ?', [amount]),
-          updated_at: new Date()
-        });
+      if (sender.balance < amount) {
+        throw badRequest('Insufficient funds');
+      }
 
-      // Credit recipient
-      await trx('wallets')
-        .where({ id: recipientWallet.id })
-        .update({
-          balance: this.db.raw('balance + ?', [amount]),
-          updated_at: new Date()
-        });
-
-      // Create transaction record
-      const transaction = {
-        id: uuidv4(),
-        wallet_id: senderWallet.id,
-        type: 'debit',
-        amount,
-        status: 'completed',
-        reference: `TRF-${uuidv4()}`,
-        metadata: {
-          recipient_wallet_id: recipientWallet.id,
-          recipient_email
-        }
-      };
-
-      await trx('transactions').insert(transaction);
-      await trx.commit();
-
-      return transaction;
-    } catch (error) {
-      await trx.rollback();
-      throw error;
-    }
+      const reference = `TRF-${randomUUID()}`;
+      await this.adjustBalance(trx, sender.id, -amount);
+      await this.adjustBalance(trx, receiver.id, amount);
+      await this.record(trx, receiver.id, 'credit', amount, `${reference}-CR`, {
+        sender_wallet_id: sender.id,
+      });
+      return this.record(trx, sender.id, 'debit', amount, reference, {
+        recipient_wallet_id: receiver.id,
+        recipient_email,
+      });
+    });
   }
 
   async withdraw(userId: string, { amount, bank_account }: WithdrawRequest): Promise<Transaction> {
-    const trx = await this.db.transaction();
-
-    try {
-      const wallet = await trx('wallets')
-        .where({ user_id: userId })
-        .first();
-
-      if (!wallet) {
-        throw new Error('Wallet not found');
-      }
-
+    return this.db.transaction(async (trx) => {
+      const wallet = await this.lockWallet(trx, userId);
       if (wallet.balance < amount) {
-        throw new Error('Insufficient funds');
+        throw badRequest('Insufficient funds');
       }
+      await this.adjustBalance(trx, wallet.id, -amount);
+      return this.record(trx, wallet.id, 'debit', amount, `WTH-${randomUUID()}`, {
+        bank_account,
+        withdrawal_type: 'bank_transfer',
+      });
+    });
+  }
 
-      // Update wallet balance
-      await trx('wallets')
-        .where({ id: wallet.id })
-        .update({
-          balance: this.db.raw('balance - ?', [amount]),
-          updated_at: new Date()
-        });
-
-      // Create transaction record
-      const transaction = {
-        id: uuidv4(),
-        wallet_id: wallet.id,
-        type: 'debit',
-        amount,
-        status: 'completed',
-        reference: `WTH-${uuidv4()}`,
-        metadata: {
-          bank_account,
-          withdrawal_type: 'bank_transfer'
-        }
-      };
-
-      await trx('transactions').insert(transaction);
-      await trx.commit();
-
-      return transaction;
-    } catch (error) {
-      await trx.rollback();
-      throw error;
+  private async lockWallet(trx: Knex.Transaction, userId: string): Promise<Wallet> {
+    const row = await trx<WalletRow>('wallets').where({ user_id: userId }).forUpdate().first();
+    if (!row) {
+      throw notFound('Wallet not found');
     }
+    return toWallet(row);
+  }
+
+  private async adjustBalance(trx: Knex.Transaction, walletId: string, delta: number): Promise<void> {
+    await trx('wallets')
+      .where({ id: walletId })
+      .update({ balance: trx.raw('balance + ?', [delta]), updated_at: trx.fn.now() });
+  }
+
+  private async record(
+    trx: Knex.Transaction,
+    walletId: string,
+    type: Transaction['type'],
+    amount: number,
+    reference: string,
+    metadata: TransactionMetadata,
+  ): Promise<Transaction> {
+    const transaction: Transaction = {
+      id: randomUUID(),
+      wallet_id: walletId,
+      type,
+      amount,
+      status: 'completed',
+      reference,
+      metadata,
+    };
+    await trx('transactions').insert({ ...transaction, metadata: JSON.stringify(metadata) });
+    return transaction;
   }
 }
 
-export default new WalletService();
+export default new WalletService(db);
