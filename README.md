@@ -1,7 +1,5 @@
 # Lendsqr Wallet Backend
 
-[![CI](https://github.com/Ghost-tech-ng/lendsqr-wallet-backend/actions/workflows/ci.yml/badge.svg)](https://github.com/Ghost-tech-ng/lendsqr-wallet-backend/actions/workflows/ci.yml)
-
 A wallet service for the Demo Credit mobile lending app, built with Node.js and TypeScript. Users can create an account, fund a wallet, transfer funds peer-to-peer and withdraw. Every sign-up is checked against the Lendsqr Adjutor Karma blacklist before the account is created.
 
 ## Why it's structured this way
